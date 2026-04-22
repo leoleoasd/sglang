@@ -181,7 +181,7 @@ class MooncakeTransferEngine:
             ret_value = self.engine.initialize(
                 hostname,
                 "P2PHANDSHAKE",
-                "rdma",
+                os.environ.get("MOONCAKE_PROTOCOL", "rdma"),
                 device_name if device_name is not None else "",
             )
         if ret_value != 0:
