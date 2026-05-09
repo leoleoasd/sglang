@@ -496,6 +496,35 @@ def monkey_patch_uvicorn_multiprocessing(timeout: float = 10):
             "uvicorn.supervisors.multiprocess not found, skipping monkey patch"
         )
 
+    try:
+        import uvicorn._subprocess as uvicorn_subprocess
+        import uvicorn.supervisors.multiprocess as uvicorn_multiprocess
+
+        def _safe_get_stdin_fileno():
+            try:
+                fileno = sys.stdin.fileno()
+                dup_fd = os.dup(fileno)
+                os.close(dup_fd)
+                return fileno
+            except (AttributeError, OSError):
+                return None
+
+        def _patched_get_subprocess(config, target, sockets):
+            kwargs = {
+                "config": config,
+                "target": target,
+                "sockets": sockets,
+                "stdin_fileno": _safe_get_stdin_fileno(),
+            }
+            return uvicorn_subprocess.spawn.Process(
+                target=uvicorn_subprocess.subprocess_started, kwargs=kwargs
+            )
+
+        uvicorn_subprocess.get_subprocess = _patched_get_subprocess
+        uvicorn_multiprocess.get_subprocess = _patched_get_subprocess
+    except Exception:
+        pass
+
 
 class SenderWrapper:
     def __init__(self, port_args: PortArgs, send_to_scheduler: zmq.Socket):

@@ -1450,6 +1450,18 @@ class ResumeMemoryOccupationReqOutput(BaseReq):
 
 
 @dataclass
+class PostProcessWeightsReqInput(BaseReq):
+    restore_weights_before_load: bool = False
+    post_process_quantization: bool = False
+
+
+@dataclass
+class PostProcessWeightsReqOutput(BaseReq):
+    success: bool
+    message: str
+
+
+@dataclass
 class CheckWeightsReqInput(BaseReq):
     action: str
 
@@ -1753,6 +1765,8 @@ class GetLoadReqOutput(BaseReq):
     num_waiting_reqs: int
     num_tokens: int
     ts_tic: float
+    queue_details: Optional[List[Dict[str, Any]]] = None
+    running_details: Optional[Dict[str, Any]] = None
 
 
 @dataclass
