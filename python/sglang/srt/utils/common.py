@@ -2311,6 +2311,7 @@ class SafeUnpickler(pickle.Unpickler):
         "sglang.srt.layers.",
         "sglang.srt.utils.",
         "torch_npu.",
+        "slime.",
     }
 
     DENY_CLASSES = {

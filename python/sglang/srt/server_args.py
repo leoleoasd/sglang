@@ -772,6 +772,7 @@ class ServerArgs:
     # Context parallelism used in the long sequence prefill phase of DeepSeek v3.2
     enable_nsa_prefill_context_parallel: bool = False
     nsa_prefill_cp_mode: str = "round-robin-split"
+    disable_indexer_rope_neox_style: bool = False
     enable_fused_qk_norm_rope: bool = False
     enable_precise_embedding_interpolation: bool = False
     enable_fused_moe_sum_all_reduce: bool = False
@@ -817,6 +818,8 @@ class ServerArgs:
     weight_loader_prefetch_checkpoints: bool = False
     weight_loader_prefetch_num_threads: int = 4
     weight_loader_drop_cache_after_load: bool = False
+    update_weight_delta_chunk_bytes: int = 512 * 1024 * 1024
+    update_weight_delta_read_workers: int = 4
     remote_instance_weight_loader_seed_instance_ip: Optional[str] = None
     remote_instance_weight_loader_seed_instance_service_port: Optional[int] = None
     remote_instance_weight_loader_send_weights_group_ports: Optional[List[int]] = None
@@ -6783,6 +6786,12 @@ class ServerArgs:
             "'round-robin-split' distributes tokens across ranks based on token_idx %% cp_size. It supports multi-batch prefill, fused MoE, and FP8 KV cache.",
         )
         parser.add_argument(
+            "--disable-indexer-rope-neox-style",
+            action="store_true",
+            help="Disable NSA indexer RoPE neox style (equivalent to INDEXER_ROPE_NEOX_STYLE=0). "
+            "If the environment variable INDEXER_ROPE_NEOX_STYLE is also set and conflicts, an error is raised.",
+        )
+        parser.add_argument(
             "--enable-prefill-context-parallel",
             action="store_true",
             help="Enable context parallelism used in the prefill phase",
@@ -6961,6 +6970,18 @@ class ServerArgs:
             "--weight-loader-disable-mmap",
             action="store_true",
             help="Disable mmap while loading weight using safetensors.",
+        )
+        parser.add_argument(
+            "--update-weight-delta-chunk-bytes",
+            type=int,
+            default=ServerArgs.update_weight_delta_chunk_bytes,
+            help="Byte cap per load_weights call when applying a delta update.",
+        )
+        parser.add_argument(
+            "--update-weight-delta-read-workers",
+            type=int,
+            default=ServerArgs.update_weight_delta_read_workers,
+            help="Max parallel I/O threads for reading delta files from disk.",
         )
         parser.add_argument(
             "--weight-loader-prefetch-checkpoints",

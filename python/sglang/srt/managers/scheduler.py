@@ -124,6 +124,7 @@ from sglang.srt.managers.io_struct import (
     LoadLoRAAdapterReqOutput,
     OpenSessionReqInput,
     PauseGenerationReqInput,
+    PostProcessWeightsReqInput,
     ProfileReq,
     ReleaseMemoryOccupationReqInput,
     RemoveExternalCorpusReqInput,
@@ -1452,6 +1453,7 @@ class Scheduler(
                 ),
                 (UpdateWeightsFromTensorReqInput, self.update_weights_from_tensor),
                 (UpdateWeightsFromIPCReqInput, self.update_weights_from_ipc),
+                (PostProcessWeightsReqInput, self.post_process_weights),
                 (GetWeightsByNameReqInput, self.get_weights_by_name),
                 (ReleaseMemoryOccupationReqInput, self.release_memory_occupation),
                 (ResumeMemoryOccupationReqInput, self.resume_memory_occupation),
@@ -3649,9 +3651,16 @@ class Scheduler(
                 recv_req.abort_all or req.rid.startswith(recv_req.rid)
             ):
                 # Abort method 3: set `to_finish`
-                # The request will still run one decode forward pass.
+                # Decode requests may still run one forward pass. PD prefill
+                # consumes this before sending KV to the decode side.
                 # Then we reuse all existing code to clean up the KV cache allocation.
                 logger.debug(f"Abort running request. {req.rid=}")
+                if (
+                    self.disaggregation_mode == DisaggregationMode.PREFILL
+                    and hasattr(req, "disagg_kv_sender")
+                    and hasattr(req.disagg_kv_sender, "abort")
+                ):
+                    req.disagg_kv_sender.abort()
                 req.to_finish = FINISH_ABORT()
 
     def _pause_engine(self) -> Tuple[List[Req], int]:

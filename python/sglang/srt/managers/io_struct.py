@@ -1407,6 +1407,8 @@ class PauseContinueBroadcast:
 class UpdateWeightFromDiskReqInput(BaseReq):
     # The model path with the new weights
     model_path: str
+    # Required iff ``load_format == "delta"``: basenames under ``model_path`` to apply.
+    files: Optional[List[str]] = None
     # The format to load the weights
     load_format: Optional[str] = None
     # Whether to abort all requests before updating weights
@@ -1437,6 +1439,41 @@ class UpdateWeightFromDiskReqOutput(BaseReq):
     num_paused_requests: Optional[int] = 0
 
 
+class DeltaEncoding(str, Enum):
+    """Position encoding for delta weight updates."""
+
+    # int32 absolute nonzero offsets.
+    INDICES = "indices"
+    # uint16 gap-deltas between consecutive sorted positions; uint32 per-param fallback.
+    DELTAS = "deltas"
+    # ``deltas`` wrapped in zstd L1.
+    DELTAS_ZSTD = "deltas_zstd"
+
+
+@dataclass
+class DeltaParam:
+    """Per-param slice into the shared (positions, values) bucket. ``pos_*`` index
+    into the uint8 byte blob; ``val_*`` index into the param-dtype value tensor."""
+
+    name: str
+    dtype: str
+    shape: List[int]
+    pos_start: int
+    pos_end: int
+    pos_width: int  # 2 or 4
+    val_start: int
+    val_end: int
+
+
+@dataclass
+class DeltaSpec:
+    """Decoding manifest for one delta bucket. ``checksum`` is verified on apply."""
+
+    encoding: DeltaEncoding
+    params: List[DeltaParam]
+    checksum: int = 0
+
+
 @dataclass
 class UpdateWeightsFromDistributedReqInput(BaseReq):
     names: List[str]
@@ -1452,6 +1489,8 @@ class UpdateWeightsFromDistributedReqInput(BaseReq):
     weight_version: Optional[str] = None
     # Optional format specification for loading
     load_format: Optional[str] = None
+    # JSON-encoded DeltaSpec; required iff load_format == "delta".
+    delta: Optional[str] = None
     # Whether to call torch.cuda.empty_cache() during flush
     torch_empty_cache: bool = False
 
@@ -1636,6 +1675,18 @@ class ResumeMemoryOccupationReqInput(BaseReq):
 @dataclass
 class ResumeMemoryOccupationReqOutput(BaseReq):
     pass
+
+
+@dataclass
+class PostProcessWeightsReqInput(BaseReq):
+    restore_weights_before_load: bool = False
+    post_process_quantization: bool = False
+
+
+@dataclass
+class PostProcessWeightsReqOutput(BaseReq):
+    success: bool
+    message: str
 
 
 @dataclass

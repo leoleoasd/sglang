@@ -20,7 +20,9 @@ import datetime
 import gc
 import hashlib
 import inspect
+import json
 import logging
+import math
 import os
 import socket
 import threading
@@ -29,7 +31,7 @@ import uuid
 from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, List, Optional, Tuple, Union
+from typing import Callable, Dict, List, Optional, Tuple, Union
 
 import torch
 import torch.distributed as dist
@@ -129,6 +131,7 @@ from sglang.srt.layers.sampler import create_sampler
 from sglang.srt.layers.torchao_utils import apply_torchao_config_to_model
 from sglang.srt.lora.lora_manager import LoRAManager
 from sglang.srt.lora.lora_registry import LoRARef
+from sglang.srt.managers.io_struct import DeltaEncoding, DeltaParam, DeltaSpec
 from sglang.srt.managers.schedule_batch import sanity_check_mm_pad_shift_value
 from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
@@ -514,7 +517,12 @@ class ModelRunner(ModelRunnerKVCacheMixin):
         self.forward_stream = torch.get_device_module(self.device).Stream()
 
         # CPU offload
-        set_offloader(create_offloader_from_server_args(server_args, dp_rank=dp_rank))
+        # For draft worker (e.g., MTP), do not set offloader to avoid overriding
+        # the main model's offloader. Draft worker uses NoopOffloader instead.
+        if not is_draft_worker:
+            set_offloader(
+                create_offloader_from_server_args(server_args, dp_rank=dp_rank)
+            )
 
         self._weight_checker = WeightChecker(model_runner=self)
 
@@ -752,7 +760,8 @@ class ModelRunner(ModelRunnerKVCacheMixin):
         self.maybe_init_ngram_embedding()
 
         # Init routed experts capturer
-        self.init_routed_experts_capturer()
+        if not self.is_draft_worker:
+            self.init_routed_experts_capturer()
 
         self.init_indexer_capturer()
 
@@ -1753,8 +1762,16 @@ class ModelRunner(ModelRunnerKVCacheMixin):
         load_format: str,
         weight_name_filter: Optional[Callable[[str], bool]] = None,
         recapture_cuda_graph: bool = False,
+        files: Optional[List[str]] = None,
     ) -> tuple[bool, str]:
-        """Update engine weights in-place from the disk."""
+        """Update weights in-place from disk. For ``load_format="delta"``, read +
+        apply each basename in ``files`` under ``model_path``; otherwise reload the
+        HF checkpoint at ``model_path``."""
+        if load_format == "delta":
+            if not files:
+                return False, "load_format='delta' requires non-empty ``files``"
+            return self._apply_delta([os.path.join(model_path, f) for f in files])
+
         logger.info(
             f"Update engine weights online from disk begin. "
             f"avail mem={get_available_gpu_memory(self.device, self.gpu_id, empty_cache=False):.2f} GB"
@@ -1984,6 +2001,7 @@ class ModelRunner(ModelRunnerKVCacheMixin):
         shapes,
         group_name,
         load_format: Optional[str] = None,
+        delta: Optional[str] = None,
     ):
         """
         Update specific parameter in the model weights online
@@ -2003,6 +2021,18 @@ class ModelRunner(ModelRunnerKVCacheMixin):
         if load_format == "flattened_bucket":
             return self._update_bucketed_weights_from_distributed(
                 names, dtypes, shapes, group_name
+            )
+        if load_format == "delta":
+            if delta is None:
+                return False, "load_format='delta' requires a DeltaSpec in the request"
+            spec_dict = json.loads(delta)
+            spec = DeltaSpec(
+                encoding=DeltaEncoding(spec_dict["encoding"]),
+                params=[DeltaParam(**p) for p in spec_dict["params"]],
+                checksum=int(spec_dict["checksum"]),
+            )
+            return self._apply_delta_from_distributed(
+                names, dtypes, shapes, group_name, spec
             )
         try:
             weights = []
@@ -2064,6 +2094,156 @@ class ModelRunner(ModelRunnerKVCacheMixin):
                 f"The full weights of the ModelRunner are partially updated. "
                 f"Please discard the whole weights."
             )
+            logger.error(error_msg)
+            return False, error_msg
+
+    def _decode_delta_one_param(
+        self,
+        encoding: DeltaEncoding,
+        positions: torch.Tensor,
+        values: torch.Tensor,
+        p: DeltaParam,
+    ) -> torch.Tensor:
+        """Decode one param's (positions, values) into a full-shape NaN-masked tensor.
+        NaN at unchanged positions triggers the patched-copy on apply."""
+        numel = math.prod(p.shape)
+        param_dtype = p.dtype if isinstance(p.dtype, torch.dtype) else getattr(torch, p.dtype)
+        flat = torch.full((numel,), float("nan"), dtype=param_dtype, device=self.device)
+        val_slice = values[p.val_start : p.val_end]
+        if val_slice.numel() == 0:
+            return flat.view(tuple(p.shape))
+
+        pos_bytes = positions[p.pos_start : p.pos_end]
+        if encoding is DeltaEncoding.INDICES:
+            width = 4  # int32 absolute indices
+        elif encoding in (DeltaEncoding.DELTAS, DeltaEncoding.DELTAS_ZSTD):
+            width = p.pos_width  # uint16 or uint32 gap-deltas
+        else:
+            raise ValueError(f"unsupported delta encoding: {encoding!r}")
+
+        n_elems = pos_bytes.numel() // width
+        b = pos_bytes.view(n_elems, width).to(torch.int64)
+        if width == 2:
+            unpacked = b[:, 0] | (b[:, 1] << 8)
+        else:  # 4
+            unpacked = b[:, 0] | (b[:, 1] << 8) | (b[:, 2] << 16) | (b[:, 3] << 24)
+
+        if encoding is DeltaEncoding.INDICES:
+            idx = unpacked
+        else:
+            # Sender encodes ``delta[k] = idx[k] - idx[k-1] - 1`` with idx[-1] := -1;
+            # receiver inverts with ``idx = cumsum(delta + 1) - 1``.
+            idx = (unpacked + 1).cumsum(dim=0) - 1
+        # Sender may concat values across params of mixed dtypes (bf16 weights
+        # + fp32 norms in one bucket); torch.cat promotes to the widest dtype,
+        # so re-cast each slice back to the param's own dtype. The promoted
+        # round-trip is exact (bf16 ⊂ fp32), no precision loss.
+        flat.index_copy_(0, idx, val_slice.to(param_dtype))
+        return flat.view(tuple(p.shape))
+
+    def _apply_delta_payload(
+        self,
+        encoding: DeltaEncoding,
+        params: List[DeltaParam],
+        positions: torch.Tensor,
+        values: torch.Tensor,
+        expected_checksum: int,
+    ) -> None:
+        """Verify checksum, decode each param, apply via the patched-copy context.
+        ``load_weights`` is called per ``update_weight_delta_chunk_bytes`` budget."""
+        actual_checksum = _delta_checksum(positions, values)
+        if actual_checksum != expected_checksum:
+            raise RuntimeError(
+                f"delta checksum mismatch: expected={expected_checksum} got={actual_checksum}; "
+                "indicates corruption between sender encode and receiver apply"
+            )
+        chunk_byte_cap = self.server_args.update_weight_delta_chunk_bytes
+        with _delta_apply_context(self.model):
+            chunk: List[Tuple[str, torch.Tensor]] = []
+            chunk_bytes = 0
+            for p in params:
+                t = self._decode_delta_one_param(encoding, positions, values, p)
+                tensor_bytes = t.numel() * t.element_size()
+                if chunk_bytes + tensor_bytes > chunk_byte_cap and chunk:
+                    self.model.load_weights(chunk)
+                    chunk = []
+                    chunk_bytes = 0
+                chunk.append((p.name, t))
+                chunk_bytes += tensor_bytes
+            if chunk:
+                self.model.load_weights(chunk)
+
+    def _decode_and_apply_blob(self, blob: bytes) -> None:
+        """Decode + apply one decompressed safetensors blob from the delta sender."""
+        from safetensors.torch import load as st_load
+
+        # st_load only returns tensors, so parse the header for metadata.
+        hdr_len = int.from_bytes(blob[:8], "little")
+        meta = json.loads(blob[8:8 + hdr_len]).get("__metadata__", {})
+        encoding = DeltaEncoding(meta["encoding"])
+        params = [DeltaParam(**p) for p in json.loads(meta["params"])]
+        expected_checksum = int(meta["checksum"])
+
+        tensors = st_load(blob)
+        positions = tensors["__positions__"].to(self.device, non_blocking=True)
+        values = tensors["__values__"].to(self.device, non_blocking=True)
+        self._apply_delta_payload(encoding, params, positions, values, expected_checksum)
+
+    def _apply_delta_from_distributed(
+        self,
+        names: List[str],
+        dtypes: List[str],
+        shapes: List[List[int]],
+        group_name: str,
+        delta: DeltaSpec,
+    ) -> tuple[bool, str]:
+        """NCCL receive: broadcast (positions, values) from sender, then apply."""
+        try:
+            recv: Dict[str, torch.Tensor] = {}
+            handles = []
+            for name, dtype, shape in zip(names, dtypes, shapes):
+                target_dtype = dtype if isinstance(dtype, torch.dtype) else getattr(torch, dtype)
+                t = torch.empty(shape, dtype=target_dtype, device=self.device)
+                handles.append(
+                    torch.distributed.broadcast(
+                        t, src=0, group=self._model_update_group[group_name], async_op=True
+                    )
+                )
+                recv[name] = t
+            for h in handles:
+                h.wait()
+
+            self._apply_delta_payload(
+                delta.encoding, delta.params, recv["__positions__"], recv["__values__"], delta.checksum
+            )
+            return True, "ok"
+        except Exception as e:
+            error_msg = f"Failed to apply delta from distributed: {e}."
+            logger.error(error_msg)
+            return False, error_msg
+
+    def _apply_delta(self, paths: List[str]) -> tuple[bool, str]:
+        """Read + decompress delta safetensors files in parallel, decode + apply each."""
+        import concurrent.futures
+
+        n_files = len(paths)
+        workers = min(n_files, self.server_args.update_weight_delta_read_workers)
+
+        def _read_and_decompress(path: str) -> bytes:
+            with open(path, "rb") as fh:
+                return _maybe_zstd_decompress(fh.read())
+
+        try:
+            # Cap peak memory at workers × file_size by applying each batch before
+            # prefetching the next.
+            for i in range(0, n_files, workers):
+                with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+                    batch = list(pool.map(_read_and_decompress, paths[i : i + workers]))
+                for blob in batch:
+                    self._decode_and_apply_blob(blob)
+            return True, f"Applied {n_files} delta file(s)"
+        except Exception as e:
+            error_msg = f"Failed to apply delta update from disk: {e}."
             logger.error(error_msg)
             return False, error_msg
 
@@ -3346,11 +3526,18 @@ class ModelRunner(ModelRunnerKVCacheMixin):
         output.expert_distribution_metrics = recorder_outputs.get("metrics")
 
         no_copy_to_cpu = not self.server_args.disable_overlap_schedule
+        # In speculative decoding, num_tokens_per_bs > 1, so we need to pass
+        # the actual number of tokens per dp rank in cuda graph, not batch size.
+        cuda_graph_num_tokens = None
+        if getattr(self.graph_runner, "bs", None):
+            cuda_graph_num_tokens = self.graph_runner.bs * getattr(
+                self.graph_runner, "num_tokens_per_bs", 1
+            )
         if (experts_capturer := get_global_experts_capturer()) is not None:
             output.routed_experts_output = experts_capturer.on_forward_end(
                 forward_batch=forward_batch,
                 can_run_graph=output.can_run_graph,
-                cuda_graph_batch=getattr(self.graph_runner, "bs", None),
+                cuda_graph_batch=cuda_graph_num_tokens,
                 no_copy_to_cpu=no_copy_to_cpu,
             )
 
@@ -3358,7 +3545,7 @@ class ModelRunner(ModelRunnerKVCacheMixin):
             output.indexer_topk_output = indexer_capturer.on_forward_end(
                 forward_batch=forward_batch,
                 can_run_graph=output.can_run_graph,
-                cuda_graph_batch=getattr(self.graph_runner, "bs", None),
+                cuda_graph_batch=cuda_graph_num_tokens,
                 no_copy_to_cpu=no_copy_to_cpu,
             )
 
@@ -3640,6 +3827,161 @@ class ModelRunner(ModelRunnerKVCacheMixin):
                 split_forward_count,
             )
         return output
+
+    def post_process_weights(self, recv_req):
+        """
+        Execute post-processing logic for model weights, such as Marlin quantization format conversion.
+        """
+        from sglang.srt.model_loader.loader import device_loading_context
+
+        target_device = torch.device("cuda", torch.cuda.current_device())
+
+        if recv_req.restore_weights_before_load:
+            for _, module in self.model.named_modules():
+                quant_method = getattr(module, "quant_method", None)
+
+                # Check if the module supports restoring weights
+                if quant_method is not None and hasattr(
+                    quant_method, "restore_weights_before_loading"
+                ):
+
+                    with device_loading_context(module, target_device):
+                        quant_method.restore_weights_before_loading(module)
+
+        if recv_req.post_process_quantization:
+            # Iterate through all modules to apply specific post-loading processing
+            for _, module in self.model.named_modules():
+                quant_method = getattr(module, "quant_method", None)
+
+                # Check if the module supports quantization post-processing
+                if quant_method is not None and hasattr(
+                    quant_method, "process_weights_after_loading"
+                ):
+
+                    # Apply the post-processing (e.g., repacking weights for Marlin kernel)
+                    with device_loading_context(module, target_device):
+                        quant_method.process_weights_after_loading(module)
+
+        return True, "Success"
+
+
+def _param_storage_index(model):
+    """Build ``find_parent(dst)``: looks up the param/buffer owning ``dst``'s storage,
+    or None. Used by ``_delta_apply_context`` to scope its patched copy_/fill_."""
+    import bisect
+
+    starts: List[int] = []
+    ends: List[int] = []
+    owners: List[torch.Tensor] = []
+    seen: set = set()
+    for tensors in (model.named_parameters(), model.named_buffers()):
+        for _, t in tensors:
+            if t.is_meta:
+                continue
+            try:
+                ptr = t.data_ptr()
+            except RuntimeError:
+                continue
+            if ptr == 0 or ptr in seen:
+                continue
+            seen.add(ptr)
+            sz = t.numel() * t.element_size()
+            starts.append(ptr)
+            ends.append(ptr + sz)
+            owners.append(t)
+    order = sorted(range(len(starts)), key=lambda i: starts[i])
+    starts = [starts[i] for i in order]
+    ends = [ends[i] for i in order]
+    owners = [owners[i] for i in order]
+
+    def find_parent(dst):
+        try:
+            ptr = dst.data_ptr()
+        except RuntimeError:
+            return None
+        idx = bisect.bisect_right(starts, ptr) - 1
+        if 0 <= idx < len(starts) and starts[idx] <= ptr < ends[idx]:
+            return owners[idx]
+        return None
+
+    return find_parent
+
+
+@contextlib.contextmanager
+def _delta_apply_context(model):
+    """Patch ``copy_`` / ``fill_`` so writes into ``model``'s param storage skip
+    positions whose source is NaN. Non-param writes go through unmodified.
+    ``post_load_weights`` runs in the original env so derived tensors (fp8 scales,
+    MoE biases, w_kc/w_vc) overwrite as usual."""
+    is_param_target = _param_storage_index(model)
+    original_copy_ = torch.Tensor.copy_
+    original_fill_ = torch.Tensor.fill_
+
+    def patched_copy_(self, src, *args, **kwargs):
+        if is_param_target(self) is not None:
+            src_aligned = (
+                src.to(device=self.device, dtype=self.dtype)
+                if src.dtype != self.dtype
+                else src
+            )
+            mask = ~torch.isnan(src_aligned)
+            self[mask] = src_aligned[mask]
+            return self
+        return original_copy_(self, src, *args, **kwargs)
+
+    def patched_fill_(self, value):
+        if is_param_target(self) is not None:
+            # NaN scalar means "don't change the param" (per-element analog of
+            # patched_copy_). Non-NaN scalars write through.
+            try:
+                if math.isnan(value):
+                    return self
+            except TypeError:
+                pass
+            return original_fill_(self, value)
+        return original_fill_(self, value)
+
+    original_post_load = getattr(model, "post_load_weights", None)
+    if original_post_load is not None:
+        def wrapped_post_load(*args, **kwargs):
+            current_copy = torch.Tensor.copy_
+            current_fill = torch.Tensor.fill_
+            torch.Tensor.copy_ = original_copy_
+            torch.Tensor.fill_ = original_fill_
+            try:
+                return original_post_load(*args, **kwargs)
+            finally:
+                torch.Tensor.copy_ = current_copy
+                torch.Tensor.fill_ = current_fill
+
+        model.post_load_weights = wrapped_post_load
+
+    torch.Tensor.copy_ = patched_copy_
+    torch.Tensor.fill_ = patched_fill_
+    try:
+        yield
+    finally:
+        torch.Tensor.copy_ = original_copy_
+        torch.Tensor.fill_ = original_fill_
+        if original_post_load is not None:
+            model.post_load_weights = original_post_load
+
+
+def _delta_checksum(positions: torch.Tensor, values: torch.Tensor) -> int:
+    """Wire-corruption check, must match the sender's computation."""
+    p = int(torch.hash_tensor(positions).item()) if positions.numel() else 0
+    v = int(torch.hash_tensor(values).item()) if values.numel() else 0
+    return p ^ (v << 1)
+
+
+def _maybe_zstd_decompress(blob: bytes) -> bytes:
+    """Decompress if zstd-framed (sender uses zstd when encoding=deltas_zstd)."""
+    # Zstandard frame magic: 0xFD2FB528 little-endian (RFC 8478 §3.1.1).
+    if blob.startswith(b"\x28\xb5\x2f\xfd"):
+        import zstandard
+
+        return zstandard.ZstdDecompressor().decompress(blob)
+    return blob
 
 
 def _model_load_weights_direct(model, named_tensors: List[Tuple[str, torch.Tensor]]):
